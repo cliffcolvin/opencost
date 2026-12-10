@@ -14,7 +14,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: ossf-scorecard-${{ github.event.pull_request.number || github.ref }}
@@ -22,7 +21,8 @@ concurrency:
 
 env:
   THRESHOLD: "5"
-  INTERNAL_PATTERN: "kubecost|opencost|cloudability|apptio|cldy"
+  INTERNAL_OWNERS: "kubecost,opencost,cloudability,apptio,cldy"
+  INTERNAL_PACKAGES: ""
   SYFT_VERSION: "1.57.2"
   SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
 
@@ -31,6 +31,9 @@ jobs:
     name: OpenSSF Scorecard
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
@@ -61,12 +64,21 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$tgz" -C "$RUNNER_TEMP" syft
 
       - name: SBOMs
+        working-directory: ${{ runner.temp }}
         env:
           SYFT_CHECK_FOR_APP_UPDATE: "false"
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/syft" "dir:$RUNNER_TEMP/base" -q --exclude './.git' -o "syft-json=$RUNNER_TEMP/base.json"
-          "$RUNNER_TEMP/syft" "dir:$GITHUB_WORKSPACE" -q --exclude './.git' -o "syft-json=$RUNNER_TEMP/head.json"
+          # Use an explicit config outside the PR checkout so a PR-controlled .syft.yaml cannot hide dependencies.
+          # Also include npm devDependencies and disable Go packages-lib loading (avoids external proxy lookups).
+          cat > "$RUNNER_TEMP/syft.yaml" <<'SYFT_YAML'
+          javascript:
+            include-dev-dependencies: true
+          golang:
+            use-packages-lib: false
+          SYFT_YAML
+          "$RUNNER_TEMP/syft" -c "$RUNNER_TEMP/syft.yaml" "dir:$RUNNER_TEMP/base" -q --exclude './.git' -o "syft-json=$RUNNER_TEMP/base.json"
+          "$RUNNER_TEMP/syft" -c "$RUNNER_TEMP/syft.yaml" "dir:$GITHUB_WORKSPACE" -q --exclude './.git' -o "syft-json=$RUNNER_TEMP/head.json"
 
       - name: Score new dependencies
         id: check
@@ -76,8 +88,11 @@ jobs:
           """Find dependencies a pull request adds and look up their OpenSSF Scorecard.
 
           Usage: ossf_check.py <base-syft.json> <head-syft.json> <comment.md>
-          Env:   THRESHOLD (default 5; a score <= THRESHOLD fails), INTERNAL_PATTERN (regex; matching
-                 package names are never sent to outside APIs).
+          Env:   THRESHOLD (default 5; a score <= THRESHOLD fails),
+                 INTERNAL_OWNERS (comma-separated exact GitHub owners / npm scopes; matching packages are never
+                 sent to outside APIs),
+                 INTERNAL_PACKAGES (comma-separated exact package names or eco:name allowlist for unscoped
+                 internal packages).
           Exit:  1 if any new dependency scores <= THRESHOLD, else 0. No comment file when nothing is new.
           A "new dependency" is a package name absent from the base branch; version bumps are not new.
           Sources: deps.dev (package -> source repo, Scorecard), then api.scorecard.dev as a fallback.
@@ -85,10 +100,13 @@ jobs:
 
           from __future__ import annotations
 
+          import http.client
           import json
           import os
           import re
           import sys
+          import time
+          import traceback
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -109,8 +127,10 @@ jobs:
               "nuget": "nuget",
               "gem": "rubygems",
           }
-          GH_SLUG = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+          GH_SLUG = re.compile(r"^[A-Za-z0-9-]+/(?!\.\.?$)[A-Za-z0-9._-]+$")
+          GO_HOSTED_PREFIXES = ("github.com/", "gitlab.com/", "bitbucket.org/")
           COMMENT_LIMIT = 60000  # GitHub caps comment bodies at 65,536 characters
+          LOOKUP_DEADLINE_SECONDS = 480.0  # Bound total API lookup time well inside the 15-minute job limit
 
           Fetch = Callable[[str], object | None]
 
@@ -130,16 +150,32 @@ jobs:
               status: str  # low | ok | no-score | no-source | internal
 
 
-          def http_json(url: str) -> object | None:
-              if not url.startswith((DEPS + "/", SCORECARD_API + "/")):
-                  raise ValueError(f"refusing to fetch unexpected URL: {url}")
-              req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "ossf-scorecard-check"})  # noqa: S310 - https hosts checked above
-              try:
-                  with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 - https hosts checked above
-                      body: object = json.loads(r.read().decode())
-                      return body
-              except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
-                  return None  # missing package or API outage both read as "no data"; reported, never fatal
+          def make_http_json(deadline: float | None = None) -> Fetch:
+              def http_json(url: str) -> object | None:
+                  if not url.startswith((DEPS + "/", SCORECARD_API + "/")):
+                      raise ValueError(f"refusing to fetch unexpected URL: {url}")
+                  timeout = 20.0
+                  if deadline is not None:
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          return None
+                      timeout = min(timeout, remaining)
+                  req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "ossf-scorecard-check"})  # noqa: S310 - https hosts checked above
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 - https hosts checked above
+                          body: object = json.loads(r.read().decode())
+                          return body
+                  except (
+                      urllib.error.URLError,
+                      http.client.HTTPException,
+                      OSError,
+                      TimeoutError,
+                      json.JSONDecodeError,
+                      UnicodeDecodeError,
+                  ):
+                      return None  # missing package or API outage both read as "no data"; reported, never fatal
+
+              return http_json
 
 
           def parse_purl(purl: str) -> Pkg | None:
@@ -178,29 +214,17 @@ jobs:
                   body = self.fetch(url)
                   return body if isinstance(body, dict) else {}
 
-              def source_repo(self, pkg: Pkg) -> str | None:
-                  if pkg.eco == "github":
-                      slug = "/".join(pkg.name.split("/")[:2])
-                      return slug if GH_SLUG.match(slug) else None
-                  if pkg.eco == "golang" and pkg.name.startswith("github.com/"):
-                      slug = "/".join(pkg.name.split("/")[1:3])
-                      return slug if GH_SLUG.match(slug) else None
-                  system = DEPS_SYSTEMS.get(pkg.eco)
-                  if not system:
-                      return None
-                  base = f"{DEPS}/systems/{system}/packages/{urllib.parse.quote(pkg.name, safe='')}"
-                  version = pkg.version
-                  if not version or version == "UNKNOWN":
-                      versions = self._get(base).get("versions")
-                      default = (
-                          [v for v in versions if isinstance(v, dict) and v.get("isDefault")]
-                          if isinstance(versions, list)
-                          else []
-                      )
-                      key = default[0].get("versionKey") if default else None
-                      version = str(key.get("version")) if isinstance(key, dict) and key.get("version") else ""
-                      if not version:
-                          return None
+              def _default_version(self, base: str) -> str:
+                  versions = self._get(base).get("versions")
+                  default = (
+                      [v for v in versions if isinstance(v, dict) and v.get("isDefault")]
+                      if isinstance(versions, list)
+                      else []
+                  )
+                  key = default[0].get("versionKey") if default else None
+                  return str(key.get("version")) if isinstance(key, dict) and key.get("version") else ""
+
+              def _source_from_version(self, base: str, version: str) -> str | None:
                   info = self._get(f"{base}/versions/{urllib.parse.quote(version, safe='')}")
                   projects = info.get("relatedProjects")
                   for rp in projects if isinstance(projects, list) else []:
@@ -211,6 +235,28 @@ jobs:
                           return slug if GH_SLUG.match(slug) else None
                   return None
 
+              def source_repo(self, pkg: Pkg) -> str | None:
+                  if pkg.eco == "github":
+                      slug = "/".join(pkg.name.split("/")[:2])
+                      return slug if GH_SLUG.match(slug) else None
+                  if pkg.eco == "golang" and pkg.name.startswith("github.com/"):
+                      slug = "/".join(pkg.name.split("/")[1:3])
+                      return slug if GH_SLUG.match(slug) else None
+                  system = DEPS_SYSTEMS.get(pkg.eco)
+                  if not system:
+                      return None
+                  api_name = pkg.name.replace("/", ":", 1) if pkg.eco == "maven" else pkg.name
+                  base = f"{DEPS}/systems/{system}/packages/{urllib.parse.quote(api_name, safe='')}"
+                  version = pkg.version
+                  if version and version != "UNKNOWN":
+                      slug = self._source_from_version(base, version)
+                      if slug:
+                          return slug
+                  default_version = self._default_version(base)
+                  if not default_version or default_version == version:
+                      return None
+                  return self._source_from_version(base, default_version)
+
               def score(self, slug: str) -> float | None:
                   sc = self._get(f"{DEPS}/projects/{urllib.parse.quote('github.com/' + slug, safe='')}").get("scorecard")
                   if isinstance(sc, dict) and isinstance(sc.get("overallScore"), (int, float)):
@@ -219,18 +265,43 @@ jobs:
                   return float(alt) if isinstance(alt, (int, float)) else None
 
 
-          def compile_internal(pattern: str) -> re.Pattern[str]:
-              return re.compile(rf"(^|[/@.])({pattern})([/._-]|$)", re.IGNORECASE)
+          def parse_csv_set(raw: str) -> frozenset[str]:
+              return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
 
-          def evaluate(pkgs: list[Pkg], resolver: Resolver, threshold: float, internal: re.Pattern[str]) -> list[Row]:
+          def is_internal_slug(slug: str, owners: frozenset[str]) -> bool:
+              owner = slug.split("/", 1)[0].lower()
+              return owner in owners
+
+
+          def is_internal_pkg(pkg: Pkg, owners: frozenset[str], allowlist: frozenset[str]) -> bool:
+              name = pkg.name.lower()
+              if name in allowlist or f"{pkg.eco}:{name}" in allowlist:
+                  return True
+              if pkg.eco == "github":
+                  return name.split("/", 1)[0] in owners
+              if pkg.eco == "golang" and name.startswith(GO_HOSTED_PREFIXES):
+                  parts = name.split("/")
+                  return len(parts) >= 2 and parts[1] in owners
+              if pkg.eco == "npm" and name.startswith("@") and "/" in name:
+                  return name[1:].split("/", 1)[0] in owners
+              return False
+
+
+          def evaluate(
+              pkgs: list[Pkg],
+              resolver: Resolver,
+              threshold: float,
+              internal_owners: frozenset[str],
+              internal_packages: frozenset[str] = frozenset(),
+          ) -> list[Row]:
               def one(p: Pkg) -> Row:
-                  if internal.search(p.name):
+                  if is_internal_pkg(p, internal_owners, internal_packages):
                       return Row(p, None, None, "internal")
                   slug = resolver.source_repo(p)
                   if not slug:
                       return Row(p, None, None, "no-source")
-                  if internal.search(slug):
+                  if is_internal_slug(slug, internal_owners):
                       return Row(p, slug, None, "internal")
                   s = resolver.score(slug)
                   return Row(p, slug, s, "no-score" if s is None else ("low" if s <= threshold else "ok"))
@@ -240,12 +311,24 @@ jobs:
 
 
           def md(s: object) -> str:
-              return str(s).replace("\\", "\\\\").replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;").replace("\n", " ")
+              return (
+                  str(s)
+                  .replace("\\", "\\\\")
+                  .replace("|", "\\|")
+                  .replace("`", "\\`")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("\r", " ")
+                  .replace("\n", " ")
+              )
+
+
+          def sanitize_cmd(s: object) -> str:
+              return str(s).replace("\r", " ").replace("\n", " ")
 
 
           ORDER = {"low": 0, "no-score": 1, "no-source": 2, "ok": 3, "internal": 4}
           LABEL = {
-              "low": ":x: score 5 or lower",
               "no-score": ":warning: no Scorecard",
               "no-source": ":warning: source repo not found",
               "ok": ":white_check_mark: ok",
@@ -283,9 +366,10 @@ jobs:
               size = sum(len(x) + 1 for x in head + tail) + 80
               for i, r in enumerate(rows):
                   src = f"[{md(r.source)}](https://scorecard.dev/viewer/?uri=github.com/{md(r.source)})" if r.source else "-"
+                  label = f":x: score {t} or lower" if r.status == "low" else LABEL[r.status]
                   line = (
                       f"| `{md(r.pkg.name)}` {md(r.pkg.version)} | {md(r.pkg.eco)} | {src} | "
-                      f"{'-' if r.score is None else f'{r.score:g}'} | {LABEL[r.status]} |"
+                      f"{'-' if r.score is None else f'{r.score:g}'} | {label} |"
                   )
                   if size + len(line) + 1 > limit:
                       body.append(f"| … {len(rows) - i} more rows in the job summary | | | | |")
@@ -301,12 +385,16 @@ jobs:
                   return 2
               base, head, out = (Path(a) for a in argv)
               threshold = float(os.environ.get("THRESHOLD", "5"))
-              internal = compile_internal(os.environ.get("INTERNAL_PATTERN", "kubecost|opencost|cloudability|apptio|cldy"))
+              internal_owners = parse_csv_set(
+                  os.environ.get("INTERNAL_OWNERS", "kubecost,opencost,cloudability,apptio,cldy")
+              )
+              internal_packages = parse_csv_set(os.environ.get("INTERNAL_PACKAGES", ""))
               pkgs = new_packages(load_sbom(base), load_sbom(head))
               if not pkgs:
                   print("No new dependencies in this PR.")
                   return 0
-              rows = evaluate(pkgs, Resolver(http_json), threshold, internal)
+              deadline = time.monotonic() + float(os.environ.get("LOOKUP_DEADLINE_SECONDS", str(LOOKUP_DEADLINE_SECONDS)))
+              rows = evaluate(pkgs, Resolver(make_http_json(deadline)), threshold, internal_owners, internal_packages)
               out.write_text(render(rows, threshold))
               summary = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary:
@@ -315,7 +403,8 @@ jobs:
               low = [r for r in rows if r.status == "low"]
               for r in low:
                   print(
-                      f"::error title=OpenSSF Scorecard {r.score:g}::{r.pkg.eco}:{r.pkg.name} ({r.source}) scores "
+                      f"::error title=OpenSSF Scorecard {r.score:g}::"
+                      f"{sanitize_cmd(r.pkg.eco)}:{sanitize_cmd(r.pkg.name)} ({sanitize_cmd(r.source)}) scores "
                       f"{r.score:g}, at or below {threshold:g}"
                   )
               print(f"{len(rows)} new dependencies, {len(low)} at or below {threshold:g}.")
@@ -323,7 +412,11 @@ jobs:
 
 
           if __name__ == "__main__":
-              sys.exit(main(sys.argv[1:]))
+              try:
+                  sys.exit(main(sys.argv[1:]))
+              except Exception:
+                  traceback.print_exc(file=sys.stderr)
+                  sys.exit(2)
           OSSF_CHECK_PY
           set +e
           python3 -I "$RUNNER_TEMP/ossf_check.py" "$RUNNER_TEMP/base.json" "$RUNNER_TEMP/head.json" "$RUNNER_TEMP/comment.md"
@@ -335,14 +428,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          STATUS: ${{ steps.check.outputs.status }}
         run: |
           set -euo pipefail
           marker='<!-- ossf-scorecard-check -->'
           id="$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-            --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | head -1)" || id=""
+            --jq ".[] | select(.user.type == \"Bot\" and (.body | startswith(\"$marker\"))) | .id" | awk 'NR==1')" || id=""
           if [[ -f "$RUNNER_TEMP/comment.md" ]]; then
             body="$RUNNER_TEMP/comment.md"
-          elif [[ -n "$id" ]]; then
+          elif [[ -n "$id" && "$STATUS" == "0" ]]; then
             printf '%s\n%s\n' "$marker" "OpenSSF Scorecard: this PR no longer adds new dependencies." > "$RUNNER_TEMP/comment.md"
             body="$RUNNER_TEMP/comment.md"
           else
