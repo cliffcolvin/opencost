@@ -68,6 +68,10 @@ func (cp *CustomProvider) PricingSourceSummary() interface{} {
 	return cp.Pricing
 }
 
+// customSpotFeatures is both the Features value of a node whose labels match
+// the configured spot label and the Pricing key holding the spot rates.
+const customSpotFeatures = "default,spot"
+
 type customProviderKey struct {
 	SpotLabel      string
 	SpotLabelValue string
@@ -188,7 +192,7 @@ func (cp *CustomProvider) RefreshCustomPricing() error {
 		cp.Pricing = make(map[string]*NodePrice)
 	}
 	cp.Pricing["default"] = &NodePrice{CPU: p.CPU, RAM: p.RAM}
-	cp.Pricing["default,spot"] = &NodePrice{CPU: p.SpotCPU, RAM: p.SpotRAM}
+	cp.Pricing[customSpotFeatures] = &NodePrice{CPU: p.SpotCPU, RAM: p.SpotRAM}
 	cp.Pricing["default,gpu"] = &NodePrice{CPU: p.CPU, RAM: p.RAM, GPU: p.GPU}
 	return nil
 }
@@ -207,6 +211,12 @@ func (cp *CustomProvider) NodePricing(key models.Key) (*models.Node, models.Pric
 	meta := models.PricingMetadata{}
 
 	k := key.Features()
+	// The kubecost_node_is_spot metric reads Node.IsSpot, which depends on
+	// UsageType, so a node selected by the spot label must carry it.
+	var usageType string
+	if k == customSpotFeatures {
+		usageType = "spot"
+	}
 	var gpuCount string
 	if _, ok := cp.Pricing[k]; !ok {
 		// Default is saying that there is no pricing info for the cluster and we should fall back to the default values.
@@ -235,10 +245,11 @@ func (cp *CustomProvider) NodePricing(key models.Key) (*models.Node, models.Pric
 	}
 
 	return &models.Node{
-		VCPUCost: cpuCost,
-		RAMCost:  ramCost,
-		GPUCost:  gpuCost,
-		GPU:      gpuCount,
+		VCPUCost:  cpuCost,
+		RAMCost:   ramCost,
+		GPUCost:   gpuCost,
+		GPU:       gpuCount,
+		UsageType: usageType,
 	}, meta, nil
 }
 
@@ -262,7 +273,7 @@ func (cp *CustomProvider) DownloadPricingData() error {
 		CPU: p.CPU,
 		RAM: p.RAM,
 	}
-	cp.Pricing["default,spot"] = &NodePrice{
+	cp.Pricing[customSpotFeatures] = &NodePrice{
 		CPU: p.SpotCPU,
 		RAM: p.SpotRAM,
 	}
@@ -465,7 +476,7 @@ func (cpk *customProviderKey) ID() string {
 
 func (cpk *customProviderKey) Features() string {
 	if cpk.Labels[cpk.SpotLabel] != "" && cpk.Labels[cpk.SpotLabel] == cpk.SpotLabelValue {
-		return "default,spot"
+		return customSpotFeatures
 	}
 	return "default" // TODO: multiple custom pricing support.
 }

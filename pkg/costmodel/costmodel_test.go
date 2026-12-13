@@ -3,6 +3,8 @@ package costmodel
 import (
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -672,4 +674,68 @@ func TestCustomProviderGPUNodeUsesDefaultHourlyPricing(t *testing.T) {
 	assert.Equal(t, cfg.GPU, node.GPUCost)
 	assert.Equal(t, "2.000000", node.GPU)
 	assert.Empty(t, node.ProviderID)
+}
+
+// kubecost_node_is_spot is emitted from Node.IsSpot, so a node that the custom
+// provider prices at spot rates because of its spot label must also report as
+// spot, while a node without the label keeps on-demand rates and reports 0.
+func TestCustomProviderSpotLabelReportsSpotNode(t *testing.T) {
+	configPath := t.TempDir()
+	t.Setenv(coreenv.ConfigPathEnvVar, configPath)
+	pricing := `{
+		"provider": "custom",
+		"CPU": "0.031611",
+		"spotCPU": "0.006655",
+		"RAM": "0.004237",
+		"spotRAM": "0.000892",
+		"spotLabel": "node.kubernetes.io/lifecycle",
+		"spotLabelValue": "spot"
+	}`
+	require.NoError(t, os.WriteFile(filepath.Join(configPath, "default.json"), []byte(pricing), 0o600))
+
+	confMan := config.NewConfigFileManager(storage.NewFileStorage("/"))
+	customProvider := &provider.CustomProvider{
+		Config: provider.NewProviderConfig(confMan, "default.json"),
+	}
+	require.NoError(t, customProvider.DownloadPricingData())
+
+	newNode := func(name, lifecycle string) *clustercache.Node {
+		return &clustercache.Node{
+			Name: name,
+			Labels: map[string]string{
+				"kubernetes.io/arch":           "amd64",
+				"node.kubernetes.io/lifecycle": lifecycle,
+			},
+			Status: v1.NodeStatus{
+				Capacity: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse("2"),
+					v1.ResourceMemory: resource.MustParse("4Gi"),
+				},
+			},
+		}
+	}
+	costModel := &CostModel{
+		Provider: customProvider,
+		Cache: &clustercache.MockClusterCache{
+			Nodes: []*clustercache.Node{
+				newNode("spot-node", "spot"),
+				newNode("on-demand-node", "normal"),
+			},
+		},
+	}
+
+	nodes, err := costModel.GetNodeCost()
+	require.NoError(t, err)
+
+	spot, ok := nodes["spot-node"]
+	require.True(t, ok)
+	assert.True(t, spot.IsSpot())
+	assert.Equal(t, "0.006655", spot.VCPUCost)
+	assert.Equal(t, "0.000892", spot.RAMCost)
+
+	onDemand, ok := nodes["on-demand-node"]
+	require.True(t, ok)
+	assert.False(t, onDemand.IsSpot())
+	assert.Equal(t, "0.031611", onDemand.VCPUCost)
+	assert.Equal(t, "0.004237", onDemand.RAMCost)
 }
